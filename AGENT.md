@@ -49,34 +49,29 @@ Do **not** repartition UFS. The system reuses stock Samsung partitions as follow
      - Disables `ANDROID_PARANOID_NETWORK`, `SECURITY_DEFEX`, `DEFEX_KERNEL_ONLY`.
      - Enables Docker/containerd requirements: `SYSVIPC`, `POSIX_MQUEUE`, `NAMESPACES`, `CGROUPS` v1, `OVERLAY_FS`, `BLK_DEV_LOOP`, `BLK_DEV_DM`, `SECCOMP`, `BRIDGE`, `VETH`, `VXLAN`, `MACVLAN`, `IPVLAN`, `NF_TABLES`, `IP_NF_*`, `IP_VS`, and USB ConfigFS (`NCM`, `ECM`, `RNDIS`, `ACM`).
      - Sets `LOCALVERSION="-linux-docker"`, `DEFAULT_HOSTNAME="a23-linux"`, clears `CMDLINE`.
-3. **Extract the Stock `dtb`**:
-   - Back up your stock `boot.img` first (from Samsung firmware `AP_*.tar.md5` or via rooted `dd if=/dev/block/by-name/boot of=/sdcard/stock_boot.img`).
-   - Unpack the Android `boot.img` v2 header (e.g., with `unpack_bootimg` or reading the header offsets) to extract `dtb` for `scripts/pack_boot.py`.
+3. **Extract or Use Included Stock `dtb`**:
+   - A verified stock Samsung A23 DTB is included at `boot/a23.dtb`.
+   - If extracting fresh from your own device's stock `boot.img` (e.g., from Samsung firmware `AP_*.tar.md5` or via rooted `dd if=/dev/block/by-name/boot of=/sdcard/stock_boot.img`), unpack the Android `boot.img` v2 header to obtain `dtb`.
 
 ---
 
 ## 3. Step 2 — Userspace Binaries & Firmware Prerequisites
 
-`scripts/build_squashfs.sh` expects the following `aarch64` Linux (musl/Alpine) binaries and firmware assets in `/scratch`:
+`scripts/build_qcom_daemons.sh` builds all `aarch64` Alpine musl userspace binaries and extracts the Turnip Vulkan driver (`libvulkan_freedreno.so`) automatically when run with the repo mounted at `/scratch`:
 
-1. **`a23_display`** (compiled from `src/a23_display.c` in an `aarch64` `alpine:3.20` container):
-   ```sh
-   apk add --no-cache gcc musl-dev libdrm-dev linux-headers
-   gcc -O2 -Wall -Wextra -Werror -I/usr/include/libdrm src/a23_display.c -o a23_display -ldrm
-   ```
-2. **Qualcomm QRTR / Modem / Wi-Fi Userspace Daemons** (compiled against musl `aarch64` from upstream `linux-msm` repos: `qrtr`, `pd-mapper`, `tqftpserv`, `rmtfs`, plus `src/a23_wlfw_bdf.c`):
-   - `qrtr-ns`, `qrtr-lookup`, `libqrtr.so.1` (from `linux-msm/qrtr`)
-   - `pd-mapper` (from `linux-msm/pd-mapper`)
-   - `tqftpserv` (from `linux-msm/tqftpserv`)
-   - `rmtfs` (from `linux-msm/rmtfs` — invoked **read-only** `-r -P -o /dev/disk/by-partlabel` so UFS modem EFS partitions are never corrupted)
-   - `a23_wlfw_bdf` (compiled from `src/a23_wlfw_bdf.c`, handles Qualcomm WLFW QMI BDF loading for `qcacld-3.0`)
-   - `liblzma.so.5` (required by `pd-mapper`/`rmtfs`)
-3. **Wi-Fi & GPU Firmware (`wifi_fw/`, `gpu_fw/`, `turnip/`)**:
-   - `wifi_fw/`: `WCNSS_qcom_cfg.ini`, `bdwlan.bin`, `regdb.bin` (extracted from stock `/vendor/firmware/wlan/qca_cld/`).
-   - `gpu_fw/a630_sqe.fw`: Adreno 610/630 SQE microcode (placed in `/vendor/firmware/` and `/lib/firmware/`).
-   - `turnip/`: Mesa Turnip `libvulkan_freedreno.so` + `freedreno_icd.aarch64.json` for Adreno 610 Vulkan (`VK_KHR_*` / `/dev/kgsl-3d0`). Optional test binaries: `src/kgsl_test.c`, `src/vk_test.c`.
+```sh
+docker run --rm --platform linux/arm64 -v "$PWD:/scratch" alpine:3.20 sh /scratch/scripts/build_qcom_daemons.sh
+```
+
+This produces:
+1. **`a23_display`** (`src/a23_display.c`) and **`bin/a23_wlfw_bdf`** (`src/a23_wlfw_bdf.c`).
+2. **Qualcomm QRTR / Modem / Wi-Fi Userspace Daemons** (cloned & compiled from `linux-msm`): `qrtr-ns`, `qrtr-lookup`, `libqrtr.so.1`, `liblzma.so.5`, `pd-mapper`, `bin/tqftpserv`, `bin/rmtfs` (invoked read-only `-r -P -o /dev/disk/by-partlabel` so UFS modem EFS is never corrupted).
+3. **Included Firmware & GPU Assets** (already in the repo):
+   - `wifi_fw/`: `WCNSS_qcom_cfg.ini`, `bdwlan.bin`, `regdb.bin`
+   - `gpu_fw/a630_sqe.fw`: Adreno 610/630 SQE microcode
+   - `turnip/freedreno_icd.aarch64.json` + extracted `libvulkan_freedreno.so`
 4. **SSH Access**:
-   - Place your public key in `/scratch/authorized_keys` before running the build scripts (never commit `authorized_keys` to git). Default root password in build scripts is `linux` (`chpasswd` it after first login).
+   - Place your public key in `./authorized_keys` before running `build_mini_initramfs.sh` / `build_squashfs.sh` (excluded by `.gitignore`; never commit it). Default root password in build scripts is `linux`.
 
 ---
 

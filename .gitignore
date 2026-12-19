@@ -16,5 +16,10 @@ a23_display
 a23_wlfw_bdf
 kgsl_test
 vk_test
+qrtr-ns
+qrtr-lookup
+pd-mapper
+bin/
+turnip/libvulkan_freedreno.so
 sqfs_root/
 rootfs/
