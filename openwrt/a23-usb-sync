@@ -1,0 +1,39 @@
+#!/bin/sh
+STATE_FILE="/tmp/a23_usb_proxy_active"
+PHONE_LAN="192.168.1.5"
+PHONE_USB="10.42.0.2"
+
+cleanup_proxy() {
+    if [ -f "$STATE_FILE" ] || ip neigh show proxy to "$PHONE_LAN" dev br-lan 2>/dev/null | grep -q "$PHONE_LAN"; then
+        ip neigh del proxy "$PHONE_LAN" dev br-lan 2>/dev/null
+        ip neigh flush to "$PHONE_LAN" dev br-lan 2>/dev/null
+    fi
+    ip route del "$PHONE_LAN/32" dev usb0 2>/dev/null
+    rm -f "$STATE_FILE"
+}
+
+if [ ! -e /sys/class/net/usb0/carrier ] || [ "$(cat /sys/class/net/usb0/carrier 2>/dev/null)" != "1" ]; then
+    cleanup_proxy
+    exit 0
+fi
+
+INFO="$(uclient-fetch -q -T 1 -O - "http://$PHONE_USB/api/usb_mode" 2>/dev/null)"
+[ -z "$INFO" ] && INFO="$(uclient-fetch -q -T 1 -O - "http://$PHONE_USB:8080/api/usb_mode" 2>/dev/null)"
+
+case "$INFO" in
+    *'"failover":1'*)
+        ip route replace "$PHONE_LAN/32" via "$PHONE_USB" dev usb0 2>/dev/null
+        ip neigh replace proxy "$PHONE_LAN" dev br-lan 2>/dev/null
+        ip neigh del "$PHONE_LAN" dev br-lan 2>/dev/null
+        if [ ! -f "$STATE_FILE" ]; then
+            touch "$STATE_FILE"
+            sysctl -w net.ipv4.ip_nonlocal_bind=1 >/dev/null 2>&1
+            arping -U -c 2 -w 2 -I br-lan -s "$PHONE_LAN" "$PHONE_LAN" >/dev/null 2>&1
+            arping -A -c 1 -w 1 -I br-lan -s "$PHONE_LAN" "$PHONE_LAN" >/dev/null 2>&1
+            sysctl -w net.ipv4.ip_nonlocal_bind=0 >/dev/null 2>&1
+        fi
+        ;;
+    *)
+        cleanup_proxy
+        ;;
+esac
