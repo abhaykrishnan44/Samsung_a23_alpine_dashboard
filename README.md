@@ -42,3 +42,5 @@ On an `aarch64` Alpine environment (or inside `alpine:3.20` on the device):
 apk add --no-cache gcc musl-dev libdrm-dev linux-headers
 gcc -O2 -Wall -Wextra -Werror -I/usr/include/libdrm src/a23_display.c -o a23_display -ldrm
 ```
+
+For full end-to-end rebuild instructions starting from the upstream kernel (`wonderful-mobile/android_kernel_samsung_a23q`), see [AGENT.md](AGENT.md).
