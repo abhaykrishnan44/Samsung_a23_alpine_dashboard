@@ -25,31 +25,33 @@ Do **not** repartition UFS. The system reuses stock Samsung partitions as follow
 
 ## 2. Step 1 — Build the Linux Kernel (`Image.gz` + `dtb`)
 
+> [!WARNING]
+> **Case-Sensitive Filesystem Required for Kernel Source**: The Linux `netfilter` tree contains case-colliding filenames (`include/uapi/linux/netfilter/xt_MARK.h` vs `xt_mark.h`, `xt_CONNMARK.h`, `xt_DSCP.h`, etc.). On macOS, clone `android_kernel_samsung_a23q` onto a **case-sensitive APFS volume** (or inside a Linux/Docker container volume) to avoid `git status` dirty files or header collisions.
+
 1. Clone the upstream kernel:
    ```sh
    git clone --depth=1 -b wonderful-u9 https://github.com/wonderful-mobile/android_kernel_samsung_a23q.git
    ```
-2. Build the kernel build image from `scripts/Dockerfile.kbuild` (Ubuntu 22.04 with `clang-12`, `lld-12`, `llvm-12`, `aarch64-linux-gnu-` binutils, `device-tree-compiler`):
+2. Build the kernel using `scripts/build_kernel.sh` (which builds `a23-kbuild` from `scripts/Dockerfile.kbuild`, applies `kernel/rsuntk_defconfig` + `scripts/apply_linux_docker_config.sh`, and exports `Image.gz`):
    ```sh
-   docker build -t a23-kbuild -f scripts/Dockerfile.kbuild scripts/
+   chmod +x scripts/build_kernel.sh
+   ./scripts/build_kernel.sh /path/to/android_kernel_samsung_a23q ./out_kernel
    ```
-3. Configure the kernel starting from `arch/arm64/configs/rsuntk_defconfig` and apply `scripts/apply_linux_docker_config.sh` (or copy `kernel/rsuntk_defconfig` directly):
-   - **Core Linux userspace**: enables `DEVTMPFS`, `DEVTMPFS_MOUNT`, `VT`, `VT_CONSOLE`, `UNIX98_PTYS`, `BINFMT_MISC`, `FANOTIFY`, `SQUASHFS`, `SQUASHFS_XZ`, `SQUASHFS_ZLIB`, `SECURITY_SELINUX_BOOTPARAM=y` (`0`).
-   - **Removes Android blockers**: disables `ANDROID_PARANOID_NETWORK` (crucial so non-Android UIDs/containers have raw sockets) and `SECURITY_DEFEX` / `DEFEX_KERNEL_ONLY`.
-   - **Docker / containerd**: enables `SYSVIPC`, `POSIX_MQUEUE`, `NAMESPACES` (`UTS_NS`, `IPC_NS`, `USER_NS`, `PID_NS`, `NET_NS`), `CGROUPS` v1 (`CGROUP_SCHED`, `CFS_BANDWIDTH`, `CGROUP_PIDS`, `CGROUP_DEVICE`, `CGROUP_FREEZER`, `CGROUP_CPUACCT`, `CGROUP_PERF`, `CGROUP_BPF`, `CPUSETS`, `MEMCG`, `BLK_CGROUP`), `OVERLAY_FS`, `BLK_DEV_LOOP`, `BLK_DEV_DM`, `SECCOMP`, `BRIDGE`, `VETH`, `VXLAN`, `MACVLAN`, `IPVLAN`, `NF_TABLES`, `IP_NF_*`, `IP_VS`.
-   - **USB Gadget**: enables `USB_CONFIGFS`, `USB_CONFIGFS_NCM`, `USB_CONFIGFS_ECM`, `USB_CONFIGFS_RNDIS`, `USB_CONFIGFS_ACM`.
-   - **Identity**: `LOCALVERSION="-linux-docker"`, `DEFAULT_HOSTNAME="a23-linux"`, clears built-in `CMDLINE`.
-4. Compile `Image.gz` and DTBs inside `a23-kbuild`:
+   Key toolchain flags inside `a23-kbuild` (Ubuntu 22.04 `clang-12` + `lld-12` + `aarch64-linux-gnu-`):
    ```sh
-   make O=out ARCH=arm64 CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm \
-     OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump READELF=llvm-readelf STRIP=llvm-strip \
-     CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
-     rsuntk_defconfig
-   ./scripts/apply_linux_docker_config.sh out/.config
-   make O=out ARCH=arm64 ... olddefconfig
-   make O=out ARCH=arm64 ... -j$(nproc) Image.gz dtbs
+   make -j$(nproc) -C /src O=/src/out ARCH=arm64 LLVM=1 CROSS_COMPILE=aarch64-linux-gnu- \
+     DTC_EXT=/usr/bin/dtc CONFIG_SECTION_MISMATCH_WARN_ONLY=y \
+     CONFIG_BUILD_ARM64_DT_OVERLAY=y KCFLAGS=-w Image.gz
    ```
-5. Locate the compiled `out/arch/arm64/boot/Image.gz` and the Samsung A23 DTB (or extract the stock DTB from a stock `boot.img` backup).
+   - **Important**: Do **not** pass `LLVM_IAS=1`; Qualcomm inline assembly requires the GNU `aarch64-linux-gnu-` assembler (`CROSS_COMPILE=aarch64-linux-gnu-`).
+   - **Config changes applied by `scripts/apply_linux_docker_config.sh`**:
+     - Enables `DEVTMPFS`, `DEVTMPFS_MOUNT`, `VT`, `VT_CONSOLE`, `UNIX98_PTYS`, `BINFMT_MISC`, `FANOTIFY`, `SQUASHFS` (`ZLIB`, `XZ`), `SECURITY_SELINUX_BOOTPARAM=y` (`0`).
+     - Disables `ANDROID_PARANOID_NETWORK`, `SECURITY_DEFEX`, `DEFEX_KERNEL_ONLY`.
+     - Enables Docker/containerd requirements: `SYSVIPC`, `POSIX_MQUEUE`, `NAMESPACES`, `CGROUPS` v1, `OVERLAY_FS`, `BLK_DEV_LOOP`, `BLK_DEV_DM`, `SECCOMP`, `BRIDGE`, `VETH`, `VXLAN`, `MACVLAN`, `IPVLAN`, `NF_TABLES`, `IP_NF_*`, `IP_VS`, and USB ConfigFS (`NCM`, `ECM`, `RNDIS`, `ACM`).
+     - Sets `LOCALVERSION="-linux-docker"`, `DEFAULT_HOSTNAME="a23-linux"`, clears `CMDLINE`.
+3. **Extract the Stock `dtb`**:
+   - Back up your stock `boot.img` first (from Samsung firmware `AP_*.tar.md5` or via rooted `dd if=/dev/block/by-name/boot of=/sdcard/stock_boot.img`).
+   - Unpack the Android `boot.img` v2 header (e.g., with `unpack_bootimg` or reading the header offsets) to extract `dtb` for `scripts/pack_boot.py`.
 
 ---
 
@@ -117,14 +119,25 @@ Because the Android `BOOT` partition (`sda25`) is capped at **96 MiB**, the syst
 
 ## 5. Step 4 — Flash & Provision the Phone
 
-1. Boot phone to **Download Mode** and flash `mini_boot.img` to `BOOT` (`heimdall flash --BOOT mini_boot.img`).
-2. Boot once into the Stage-1 rescue shell (`ssh root@10.42.0.2` over USB NCM), copy `alpine-docker.sqfs` to `/mnt/cache/alpine-docker.sqfs` (`sda30`).
-3. Format `/dev/sda34` as `ext4` **once** if it still contains Android FBE/userdata:
+1. **Prerequisites**: Unlock the bootloader (`OEM Unlock` + Download Mode long-press Vol Up) and ensure `vbmeta` verification is disabled (standard unlocked Samsung setup).
+2. **Enter Download Mode**: Power off, hold **Vol Up + Vol Down**, and plug in the USB cable (press Vol Up once to confirm Download Mode).
+3. **Flash `mini_boot.img` with Heimdall** (using `heimdall` built from source on macOS/Linux, or Odin on Windows with `.tar` packaging):
    ```sh
-   mkfs.ext4 -F -L userdata /dev/sda34
+   heimdall print-pit --no-reboot   # optional: verify BOOT partition exists
+   heimdall flash --BOOT mini_boot.img
    ```
-4. Reboot. The phone boots into full Stage-2 Alpine + Docker + `a23_display` (`http://10.42.0.2` or Wi-Fi LAN IP).
-5. Deploy containers onto `/mnt/data`:
+   - **Critical Samsung Bootloader Constraints**:
+     - `scripts/pack_boot.py` appends the `SEANDROIDENFORCE` trailer at the end of `mini_boot.img`. Without it, the Samsung Qualcomm bootloader halts on boot.
+     - Keep `mini_initramfs.cpio.gz` small (~3 MB -> ~23.5 MB `mini_boot.img`). Packing a ~66 MB full ramdisk directly into `boot.img` exceeds Samsung's bootloader ramdisk limit even though `sda25` is 96 MiB.
+4. **Provision `/mnt/cache` and `/mnt/data`**:
+   - On first boot, Stage-1 starts `dropbear` SSH on `usb0` (`10.42.0.2`). Connect via `ssh root@10.42.0.2` (password `linux` or your `authorized_keys`).
+   - Copy `alpine-docker.sqfs` to `/mnt/cache/alpine-docker.sqfs` (`/dev/sda30`).
+   - Format `/dev/sda34` (`userdata`) as `ext4` **once** if it still contains Android FBE/userdata:
+     ```sh
+     mkfs.ext4 -F -L userdata /dev/sda34
+     ```
+   - Reboot (`reboot`). The phone boots into full Stage-2 Alpine + Docker + `a23_display` (`http://10.42.0.2` or Wi-Fi LAN IP).
+5. **Deploy Containers onto `/mnt/data`**:
    - `homeassistant` (`ghcr.io/home-assistant/home-assistant:stable`, `:8123`, config `/mnt/data/homeassistant`)
    - `netpulse` (ARM64 image with `--no-healthcheck`, `:3000`, data `/mnt/data/netpulse`)
 
