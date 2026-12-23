@@ -601,6 +601,7 @@ struct app_state {
     int usb_carrier;
     int usb_failover;
     char lan_ip_saved[32];
+    uint64_t last_usb_replug_ms;
     int ntp_synced;
     int bat_pct;
     char bat_status[32];
@@ -1141,10 +1142,45 @@ static void apply_usb_failover(struct app_state *app, int enable) {
     }
 }
 
+static void usb_gadget_soft_replug(void) {
+    pid_t pid = fork();
+    if (pid == 0) {
+        pid_t gp = fork();
+        if (gp == 0) {
+            int devnull = open("/dev/null", O_RDWR);
+            if (devnull >= 0) {
+                dup2(devnull, STDIN_FILENO);
+                dup2(devnull, STDOUT_FILENO);
+                dup2(devnull, STDERR_FILENO);
+                if (devnull > 2) close(devnull);
+            }
+            write_sysfs("/sys/class/usb_notify/usb_control/usb_data_enabled", "1");
+            const char *sc = "/sys/class/udc/4e00000.dwc3/soft_connect";
+            if (access(sc, W_OK) == 0) {
+                write_sysfs(sc, "disconnect");
+                usleep(400000);
+                write_sysfs(sc, "connect");
+            } else {
+                const char *udc = "/sys/kernel/config/usb_gadget/g1/UDC";
+                write_sysfs(udc, "\n");
+                usleep(400000);
+                write_sysfs(udc, "4e00000.dwc3");
+            }
+            _exit(0);
+        }
+        _exit(0);
+    }
+    if (pid > 0) waitpid(pid, NULL, 0);
+}
+
 static void refresh_net_status(struct app_state *app) {
-    char ip[32] = {0};
+    char ip[32] = {0}, ubuf[16] = {0};
     read_iface_ipv4("wlan0", ip, sizeof(ip));
     snprintf(app->wlan_ip, sizeof(app->wlan_ip), "%s", ip);
+    if (read_sysfs_str("/sys/class/power_supply/usb/online", ubuf, sizeof(ubuf)) == 0) {
+        app->usb_online = atoi(ubuf);
+    }
+    int prev_usb = app->usb_carrier;
     app->usb_carrier = read_usb0_carrier();
 
     int prev_conn = app->is_connected;
@@ -1185,7 +1221,7 @@ static void refresh_net_status(struct app_state *app) {
     } else {
         app->is_connected = 0;
         app->connected_ssid[0] = '\0';
-        if (app->wifi_disabled && app->usb_carrier && !app->usb_failover) {
+        if (app->wifi_disabled && app->usb_carrier && (!app->usb_failover || !prev_usb)) {
             apply_usb_failover(app, 1);
         }
     }
@@ -4829,6 +4865,11 @@ int main(int argc, char **argv) {
         if (tnow - app.last_net_poll_ms >= poll_interval) {
             app.last_net_poll_ms = tnow;
             refresh_net_status(&app);
+            if (!app.usb_carrier && app.usb_online &&
+                (tnow - app.last_usb_replug_ms >= 20000ULL)) {
+                app.last_usb_replug_ms = tnow;
+                usb_gadget_soft_replug();
+            }
             if (!app.is_connected && !app.user_disconnected && !app.wifi_disabled && !app.drm.is_on &&
                 app.conn_fd < 0 && app.scan_fd < 0 &&
                 (tnow - app.last_auto_retry_ms >= 60000ULL)) {
