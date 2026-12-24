@@ -601,6 +601,9 @@ struct app_state {
     int usb_carrier;
     int usb_failover;
     char lan_ip_saved[32];
+    int prev_usb_online;
+    int usb_reset_pending;
+    int usb_replug_attempt;
     uint64_t last_usb_replug_ms;
     int ntp_synced;
     int bat_pct;
@@ -1114,9 +1117,12 @@ static void apply_usb_failover(struct app_state *app, int enable) {
     if (last_dot) snprintf(last_dot, sizeof(net24) - (size_t)(last_dot - net24), ".0/24");
     else snprintf(net24, sizeof(net24), "192.168.1.0/24");
 
-    char cmd[1024];
+    char cmd[1280];
     if (enable) {
         snprintf(cmd, sizeof(cmd),
+                 "/sbin/ip link set usb0 up 2>/dev/null; "
+                 "/sbin/ip -4 addr show dev usb0 2>/dev/null | grep -q ' 10\\.42\\.0\\.2/' || "
+                 "/sbin/ip addr add 10.42.0.2/24 dev usb0 2>/dev/null; "
                  "/sbin/ip addr replace %s/32 dev lo 2>/dev/null || "
                  "{ /sbin/ip addr del %s/32 dev lo 2>/dev/null; /sbin/ip addr add %s/32 dev lo; }; "
                  "/sbin/ip route replace %s via 10.42.0.1 dev usb0 src %s 2>/dev/null; "
@@ -1131,18 +1137,25 @@ static void apply_usb_failover(struct app_state *app, int enable) {
     } else {
         snprintf(cmd, sizeof(cmd),
                  "while iptables -t nat -D POSTROUTING -s 172.16.0.0/12 ! -d 10.42.0.0/24 -o usb0 -j SNAT --to-source %s 2>/dev/null; do :; done; "
-                 "while iptables -t nat -D POSTROUTING -s 172.16.0.0/12 -o usb0 -j SNAT --to-source %s 2>/dev/null; do :; done; "
                  "/sbin/ip route del %s via 10.42.0.1 dev usb0 2>/dev/null; "
                  "/sbin/ip route del default via 10.42.0.1 dev usb0 2>/dev/null; "
                  "/sbin/ip addr del %s/32 dev lo 2>/dev/null; "
                  "true",
-                 ip, ip, net24, ip);
+                 ip, net24, ip);
         run_sh_wait(cmd);
         app->usb_failover = 0;
     }
 }
 
-static void usb_gadget_soft_replug(void) {
+static void usb_gadget_reset(int attempt, const char *reason) {
+    if (attempt < 5 || (attempt % 10) == 0) {
+        char mbuf[32] = {0};
+        read_sysfs_str("/sys/devices/platform/soc/4e00000.ssusb/mode", mbuf, sizeof(mbuf));
+        fprintf(stderr, "a23_display: usb reset #%d (%s, mode=%s)\n",
+                attempt, reason ? reason : "retry", mbuf[0] ? mbuf : "?");
+        fflush(stderr);
+    }
+
     pid_t pid = fork();
     if (pid == 0) {
         pid_t gp = fork();
@@ -1154,17 +1167,33 @@ static void usb_gadget_soft_replug(void) {
                 dup2(devnull, STDERR_FILENO);
                 if (devnull > 2) close(devnull);
             }
-            write_sysfs("/sys/class/usb_notify/usb_control/usb_data_enabled", "1");
+            const char *ssusb_mode = "/sys/devices/platform/soc/4e00000.ssusb/mode";
+            const char *udc_bind = "/sys/kernel/config/usb_gadget/g1/UDC";
             const char *sc = "/sys/class/udc/4e00000.dwc3/soft_connect";
-            if (access(sc, W_OK) == 0) {
+
+            write_sysfs("/sys/class/usb_notify/usb_control/usb_data_enabled", "1");
+
+            if (attempt >= 1 && (attempt % 2) == 1) {
+                /* Escalate: full configfs UDC rebind + dwc3-msm DRD mode reset */
+                if (access(ssusb_mode, W_OK) == 0) write_sysfs(ssusb_mode, "none");
+                if (access(udc_bind, W_OK) == 0) write_sysfs(udc_bind, "\n");
+                usleep(600000);
+                if (access(udc_bind, W_OK) == 0) write_sysfs(udc_bind, "4e00000.dwc3");
+                if (access(ssusb_mode, W_OK) == 0) write_sysfs(ssusb_mode, "peripheral");
+                usleep(300000);
+                run_sh_wait("/sbin/ip link set usb0 up 2>/dev/null; "
+                            "/sbin/ip -4 addr show dev usb0 2>/dev/null | grep -q ' 10\\.42\\.0\\.2/' || "
+                            "/sbin/ip addr add 10.42.0.2/24 dev usb0 2>/dev/null");
+            } else if (access(ssusb_mode, W_OK) == 0) {
+                /* Primary: cycle dwc3-msm mode (sets vbus_active=false->true, B_SESS_VLD, exits LPM) */
+                write_sysfs(ssusb_mode, "none");
+                usleep(600000);
+                write_sysfs(ssusb_mode, "peripheral");
+            } else if (access(sc, W_OK) == 0) {
+                /* Fallback for non-dwc3-msm kernels */
                 write_sysfs(sc, "disconnect");
                 usleep(400000);
                 write_sysfs(sc, "connect");
-            } else {
-                const char *udc = "/sys/kernel/config/usb_gadget/g1/UDC";
-                write_sysfs(udc, "\n");
-                usleep(400000);
-                write_sysfs(udc, "4e00000.dwc3");
             }
             _exit(0);
         }
@@ -1182,6 +1211,24 @@ static void refresh_net_status(struct app_state *app) {
     }
     int prev_usb = app->usb_carrier;
     app->usb_carrier = read_usb0_carrier();
+
+    if (app->prev_usb_online >= 0 && app->prev_usb_online != app->usb_online) {
+        fprintf(stderr, "a23_display: USB power %d->%d (carrier=%d)\n",
+                app->prev_usb_online, app->usb_online, app->usb_carrier);
+        fflush(stderr);
+        if (app->prev_usb_online == 1 && app->usb_online == 0) {
+            app->usb_replug_attempt = 0;
+            app->usb_reset_pending = 0;
+        } else if (app->prev_usb_online == 0 && app->usb_online == 1) {
+            app->usb_replug_attempt = 0;
+            if (!app->usb_carrier) app->usb_reset_pending = 1;
+        }
+    }
+    app->prev_usb_online = app->usb_online;
+    if (app->usb_carrier) {
+        app->usb_replug_attempt = 0;
+        app->usb_reset_pending = 0;
+    }
 
     int prev_conn = app->is_connected;
     char prev_ssid[MAX_SSID];
@@ -4406,6 +4453,7 @@ int main(int argc, char **argv) {
     app.selected_ctr = -1;
     app.active_slot = -1;
     app.bat_pct = -1;
+    app.prev_usb_online = -1;
     app.page = PAGE_OVERVIEW;
     load_last_lan_ip(&app);
     snprintf(app.status_line, sizeof(app.status_line), "Ready - tap Search to scan Wi-Fi");
@@ -4865,10 +4913,20 @@ int main(int argc, char **argv) {
         if (tnow - app.last_net_poll_ms >= poll_interval) {
             app.last_net_poll_ms = tnow;
             refresh_net_status(&app);
-            if (!app.usb_carrier && app.usb_online &&
-                (tnow - app.last_usb_replug_ms >= 20000ULL)) {
-                app.last_usb_replug_ms = tnow;
-                usb_gadget_soft_replug();
+            if (!app.usb_carrier) {
+                if (app.usb_reset_pending) {
+                    app.usb_reset_pending = 0;
+                    app.last_usb_replug_ms = tnow;
+                    usb_gadget_reset(app.usb_replug_attempt++, "power_restored");
+                } else if (app.usb_online &&
+                           (tnow - app.last_usb_replug_ms >= 14500ULL)) {
+                    app.last_usb_replug_ms = tnow;
+                    usb_gadget_reset(app.usb_replug_attempt++, "usb_online_no_carrier");
+                } else if (app.wifi_disabled && !app.usb_online &&
+                           (tnow - app.last_usb_replug_ms >= 59000ULL)) {
+                    app.last_usb_replug_ms = tnow;
+                    usb_gadget_reset(app.usb_replug_attempt++, "wifi_off_usb_stale");
+                }
             }
             if (!app.is_connected && !app.user_disconnected && !app.wifi_disabled && !app.drm.is_on &&
                 app.conn_fd < 0 && app.scan_fd < 0 &&

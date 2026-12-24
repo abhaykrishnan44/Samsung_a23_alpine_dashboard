@@ -24,8 +24,8 @@ case "$INFO" in
     *'"failover":1'*)
         ip route replace "$PHONE_LAN/32" via "$PHONE_USB" dev usb0 2>/dev/null
         ip neigh replace proxy "$PHONE_LAN" dev br-lan 2>/dev/null
-        ip neigh del "$PHONE_LAN" dev br-lan 2>/dev/null
         if [ ! -f "$STATE_FILE" ]; then
+            ip neigh del "$PHONE_LAN" dev br-lan 2>/dev/null
             touch "$STATE_FILE"
             sysctl -w net.ipv4.ip_nonlocal_bind=1 >/dev/null 2>&1
             arping -U -c 2 -w 2 -I br-lan -s "$PHONE_LAN" "$PHONE_LAN" >/dev/null 2>&1
