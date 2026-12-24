@@ -133,7 +133,9 @@ fi
 
 # Install display + QRTR + PD-mapper + modem/Wi-Fi daemons
 cp /scratch/a23_display /scratch/qrtr-ns /scratch/qrtr-lookup /scratch/pd-mapper /scratch/bin/rmtfs /scratch/bin/tqftpserv /scratch/bin/a23_wlfw_bdf "$ROOTFS/usr/bin/"
+cp /scratch/scripts/a23-update-ctr "$ROOTFS/usr/bin/a23-update-ctr" 2>/dev/null || true
 chmod 755 "$ROOTFS/usr/bin/a23_display" "$ROOTFS/usr/bin/qrtr-ns" "$ROOTFS/usr/bin/qrtr-lookup" "$ROOTFS/usr/bin/pd-mapper" "$ROOTFS/usr/bin/rmtfs" "$ROOTFS/usr/bin/tqftpserv" "$ROOTFS/usr/bin/a23_wlfw_bdf"
+[ -f "$ROOTFS/usr/bin/a23-update-ctr" ] && chmod 755 "$ROOTFS/usr/bin/a23-update-ctr"
 cp -L /scratch/libqrtr.so.1 /scratch/liblzma.so.5 "$ROOTFS/usr/lib/"
 chmod 755 "$ROOTFS/usr/lib/libqrtr.so.1" "$ROOTFS/usr/lib/liblzma.so.5"
 ln -sf libqrtr.so.1 "$ROOTFS/usr/lib/libqrtr.so"

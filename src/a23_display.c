@@ -4361,11 +4361,7 @@ static void handle_web_request(struct app_state *app, struct web_client *c, uint
                 } else {
                     char lbl[96];
                     snprintf(lbl, sizeof(lbl), "Updating %s", cname);
-                    snprintf(cmd, sizeof(cmd),
-                             "IMG=$(docker inspect --format '{{.Config.Image}}' '%s' 2>/dev/null); "
-                             "[ -n \"$IMG\" ] || { echo 'Container %s not found'; exit 1; }; "
-                             "case \"$IMG\" in netpulse:*) echo \"Local ARM64 build ($IMG)\";; *) docker pull \"$IMG\" 2>&1;; esac",
-                             cname, cname);
+                    snprintf(cmd, sizeof(cmd), "/usr/bin/a23-update-ctr '%s' 2>&1", cname);
                     start_cmd(app, lbl, cmd);
                 }
             }

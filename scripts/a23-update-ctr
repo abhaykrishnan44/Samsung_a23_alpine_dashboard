@@ -1,0 +1,114 @@
+#!/bin/sh
+set -eu
+
+NAME="${1:-}"
+case "$NAME" in
+    ''|*[!A-Za-z0-9_.-]*)
+        echo "ERR Invalid container name"
+        exit 1
+        ;;
+esac
+
+OLD_IMG="$(docker inspect --format '{{.Config.Image}}' "$NAME" 2>/dev/null || true)"
+if [ -z "$OLD_IMG" ]; then
+    echo "ERR Container $NAME not found"
+    exit 1
+fi
+
+# Map legacy local-only image tags to their official GitHub Container Registry repos
+TARGET_IMG="$OLD_IMG"
+case "$OLD_IMG" in
+    netpulse:*)
+        TARGET_IMG="ghcr.io/gnacho/netpulse:latest"
+        ;;
+    streaming-catalogs-local:*)
+        echo "ERR Local-only image ($OLD_IMG) - no registry repo configured"
+        exit 0
+        ;;
+esac
+
+# Require a registry/org path before attempting docker pull
+case "$TARGET_IMG" in
+    */*) ;;
+    *)
+        echo "ERR Local image ($TARGET_IMG) - no remote registry configured"
+        exit 0
+        ;;
+esac
+
+OLD_ID="$(docker inspect --format '{{.Image}}' "$NAME")"
+
+echo "Pulling $TARGET_IMG..."
+if ! docker pull "$TARGET_IMG" >/dev/null 2>&1; then
+    echo "ERR Pull failed for $TARGET_IMG (running container untouched)"
+    exit 1
+fi
+
+NEW_ID="$(docker image inspect --format '{{.Id}}' "$TARGET_IMG")"
+if [ "$OLD_ID" = "$NEW_ID" ] && [ "$OLD_IMG" = "$TARGET_IMG" ]; then
+    echo "OK $NAME already up to date ($TARGET_IMG)"
+    exit 0
+fi
+
+# Preserve container settings safely via temporary files (removed on exit)
+TMPDIR_UPD="$(mktemp -d /tmp/a23upd.XXXXXX)"
+chmod 700 "$TMPDIR_UPD"
+trap 'rm -rf "$TMPDIR_UPD"' EXIT
+
+docker image inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$OLD_ID" 2>/dev/null > "$TMPDIR_UPD/img.env" || : > "$TMPDIR_UPD/img.env"
+docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$NAME" > "$TMPDIR_UPD/ctr.env"
+grep -Fxvf "$TMPDIR_UPD/img.env" "$TMPDIR_UPD/ctr.env" > "$TMPDIR_UPD/custom.env" || : > "$TMPDIR_UPD/custom.env"
+chmod 600 "$TMPDIR_UPD/custom.env"
+
+NET_MODE="$(docker inspect --format '{{.HostConfig.NetworkMode}}' "$NAME")"
+RESTART="$(docker inspect --format '{{.HostConfig.RestartPolicy.Name}}' "$NAME")"
+PRIV="$(docker inspect --format '{{.HostConfig.Privileged}}' "$NAME")"
+HC_TEST="$(docker inspect --format '{{if .Config.Healthcheck}}{{index .Config.Healthcheck.Test 0}}{{end}}' "$NAME" 2>/dev/null || true)"
+docker inspect --format '{{range .HostConfig.Binds}}{{println .}}{{end}}' "$NAME" > "$TMPDIR_UPD/binds"
+docker inspect --format '{{range $p, $conf := .HostConfig.PortBindings}}{{range $conf}}{{if .HostIp}}{{.HostIp}}:{{end}}{{if .HostPort}}{{.HostPort}}:{{end}}{{$p}}{{"\n"}}{{end}}{{end}}' "$NAME" > "$TMPDIR_UPD/ports"
+
+# Build docker run argv without shell word-splitting hazards
+set -- run -d --name "$NAME"
+[ -s "$TMPDIR_UPD/custom.env" ] && set -- "$@" --env-file "$TMPDIR_UPD/custom.env"
+if [ -n "$NET_MODE" ] && [ "$NET_MODE" != "default" ] && [ "$NET_MODE" != "bridge" ]; then
+    set -- "$@" --network "$NET_MODE"
+fi
+if [ -n "$RESTART" ] && [ "$RESTART" != "no" ]; then
+    set -- "$@" --restart "$RESTART"
+fi
+[ "$PRIV" = "true" ] && set -- "$@" --privileged
+[ "$HC_TEST" = "NONE" ] && set -- "$@" --no-healthcheck
+
+while IFS= read -r b; do
+    [ -n "$b" ] && set -- "$@" -v "$b"
+done < "$TMPDIR_UPD/binds"
+
+while IFS= read -r p; do
+    [ -n "$p" ] && set -- "$@" -p "$p"
+done < "$TMPDIR_UPD/ports"
+
+set -- "$@" "$TARGET_IMG"
+
+PREV="${NAME}.prev"
+docker rm -f "$PREV" >/dev/null 2>&1 || true
+
+echo "Recreating $NAME on $TARGET_IMG..."
+docker stop -t 10 "$NAME" >/dev/null 2>&1 || true
+docker rename "$NAME" "$PREV"
+
+if docker "$@" >/dev/null 2>&1; then
+    docker rm "$PREV" >/dev/null 2>&1 || true
+    # Clean up old image if no other container references it
+    if [ "$OLD_ID" != "$NEW_ID" ]; then
+        docker rmi "$OLD_ID" >/dev/null 2>&1 || true
+    fi
+    echo "OK Updated $NAME -> $TARGET_IMG"
+    exit 0
+else
+    echo "ERR Recreate failed - rolling back $NAME"
+    docker rm -f "$NAME" >/dev/null 2>&1 || true
+    docker rename "$PREV" "$NAME" >/dev/null 2>&1 || true
+    docker start "$NAME" >/dev/null 2>&1 || true
+    echo "ERR Update failed for $NAME (rolled back)"
+    exit 1
+fi
