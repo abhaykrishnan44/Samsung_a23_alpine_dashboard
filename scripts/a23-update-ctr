@@ -15,33 +15,89 @@ if [ -z "$OLD_IMG" ]; then
     exit 1
 fi
 
-# Map legacy local-only image tags to their official GitHub Container Registry repos
-TARGET_IMG="$OLD_IMG"
-case "$OLD_IMG" in
-    netpulse:*)
-        TARGET_IMG="ghcr.io/gnacho/netpulse:latest"
-        ;;
-    streaming-catalogs-local:*)
-        echo "ERR Local-only image ($OLD_IMG) - no registry repo configured"
-        exit 0
-        ;;
-esac
-
-# Require a registry/org path before attempting docker pull
-case "$TARGET_IMG" in
-    */*) ;;
-    *)
-        echo "ERR Local image ($TARGET_IMG) - no remote registry configured"
-        exit 0
-        ;;
-esac
-
 OLD_ID="$(docker inspect --format '{{.Image}}' "$NAME")"
+TMPDIR_UPD="$(mktemp -d /tmp/a23upd.XXXXXX)"
+chmod 700 "$TMPDIR_UPD"
+trap 'rm -rf "$TMPDIR_UPD"' EXIT
 
-echo "Pulling $TARGET_IMG..."
-if ! docker pull "$TARGET_IMG" >/dev/null 2>&1; then
-    echo "ERR Pull failed for $TARGET_IMG (running container untouched)"
-    exit 1
+TARGET_IMG="$OLD_IMG"
+
+if [ "$NAME" = "netpulse" ] || echo "$OLD_IMG" | grep -qE '^(ghcr\.io/gnacho/)?netpulse:'; then
+    echo "Checking latest gnacho/netpulse GitHub release..."
+    TAG="$(wget -qO- -T 10 'https://api.github.com/repos/gnacho/netpulse/releases/latest' 2>/dev/null | sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)"
+    if [ -z "$TAG" ]; then
+        echo "ERR Failed to query GitHub Releases for gnacho/netpulse"
+        exit 1
+    fi
+    VER="${TAG#v}"
+    TARGET_IMG="netpulse:${TAG}-arm64"
+    if [ "$OLD_IMG" = "$TARGET_IMG" ]; then
+        echo "OK netpulse already up to date ($TARGET_IMG)"
+        exit 0
+    fi
+
+    TAR_NAME="netpulse_${VER}_linux_arm64.tar.gz"
+    BASE_URL="https://github.com/gnacho/netpulse/releases/download/${TAG}"
+    echo "Downloading ${TAR_NAME} from GitHub Releases..."
+    if ! wget -qO "$TMPDIR_UPD/$TAR_NAME" -T 60 "${BASE_URL}/${TAR_NAME}"; then
+        echo "ERR Download failed for ${TAR_NAME} (container untouched)"
+        exit 1
+    fi
+    if wget -qO "$TMPDIR_UPD/checksums.txt" -T 15 "${BASE_URL}/checksums.txt"; then
+        EXP="$(grep " ${TAR_NAME}\$" "$TMPDIR_UPD/checksums.txt" | awk '{print $1}' | head -n 1 || true)"
+        if [ -n "$EXP" ]; then
+            GOT="$(sha256sum "$TMPDIR_UPD/$TAR_NAME" | awk '{print $1}')"
+            if [ "$EXP" != "$GOT" ]; then
+                echo "ERR SHA-256 mismatch for ${TAR_NAME}"
+                exit 1
+            fi
+        fi
+    fi
+
+    tar -xzf "$TMPDIR_UPD/$TAR_NAME" -C "$TMPDIR_UPD" netpulse
+    # Verify ELF e_machine == 0x00b7 (little-endian aarch64: b7 00 at offset 18..19)
+    EMACH="$(od -An -tx1 -j18 -N2 "$TMPDIR_UPD/netpulse" | tr -d ' \n')"
+    if [ "$EMACH" != "b700" ]; then
+        echo "ERR Downloaded binary is not aarch64 (e_machine=$EMACH)"
+        exit 1
+    fi
+
+    cat > "$TMPDIR_UPD/Dockerfile" <<'EOF'
+FROM alpine:3.20
+RUN apk add --no-cache ca-certificates tzdata openssh-client \
+    && addgroup -g 1000 -S netpulse \
+    && adduser -u 1000 -S -G netpulse -h /data netpulse \
+    && mkdir -p /data && chown 1000:1000 /data
+COPY netpulse /usr/local/bin/netpulse
+RUN chmod 755 /usr/local/bin/netpulse
+ENV DATA_DIR=/data PORT=3000 NETPULSE_BIND=0.0.0.0
+USER 1000:1000
+WORKDIR /data
+EXPOSE 3000
+ENTRYPOINT ["/usr/local/bin/netpulse"]
+EOF
+    echo "Building $TARGET_IMG..."
+    if ! docker build -q -t "$TARGET_IMG" "$TMPDIR_UPD" >/dev/null 2>&1; then
+        echo "ERR Failed building $TARGET_IMG (container untouched)"
+        exit 1
+    fi
+else
+    case "$TARGET_IMG" in
+        streaming-catalogs-local:*)
+            echo "ERR Local-only image ($TARGET_IMG) - no registry repo configured"
+            exit 0
+            ;;
+        */*) ;;
+        *)
+            echo "ERR Local image ($TARGET_IMG) - no remote registry configured"
+            exit 0
+            ;;
+    esac
+    echo "Pulling $TARGET_IMG..."
+    if ! docker pull "$TARGET_IMG" >/dev/null 2>&1; then
+        echo "ERR Pull failed for $TARGET_IMG (container untouched)"
+        exit 1
+    fi
 fi
 
 NEW_ID="$(docker image inspect --format '{{.Id}}' "$TARGET_IMG")"
@@ -51,10 +107,6 @@ if [ "$OLD_ID" = "$NEW_ID" ] && [ "$OLD_IMG" = "$TARGET_IMG" ]; then
 fi
 
 # Preserve container settings safely via temporary files (removed on exit)
-TMPDIR_UPD="$(mktemp -d /tmp/a23upd.XXXXXX)"
-chmod 700 "$TMPDIR_UPD"
-trap 'rm -rf "$TMPDIR_UPD"' EXIT
-
 docker image inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$OLD_ID" 2>/dev/null > "$TMPDIR_UPD/img.env" || : > "$TMPDIR_UPD/img.env"
 docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$NAME" > "$TMPDIR_UPD/ctr.env"
 grep -Fxvf "$TMPDIR_UPD/img.env" "$TMPDIR_UPD/ctr.env" > "$TMPDIR_UPD/custom.env" || : > "$TMPDIR_UPD/custom.env"
@@ -67,7 +119,6 @@ HC_TEST="$(docker inspect --format '{{if .Config.Healthcheck}}{{index .Config.He
 docker inspect --format '{{range .HostConfig.Binds}}{{println .}}{{end}}' "$NAME" > "$TMPDIR_UPD/binds"
 docker inspect --format '{{range $p, $conf := .HostConfig.PortBindings}}{{range $conf}}{{if .HostIp}}{{.HostIp}}:{{end}}{{if .HostPort}}{{.HostPort}}:{{end}}{{$p}}{{"\n"}}{{end}}{{end}}' "$NAME" > "$TMPDIR_UPD/ports"
 
-# Build docker run argv without shell word-splitting hazards
 set -- run -d --name "$NAME"
 [ -s "$TMPDIR_UPD/custom.env" ] && set -- "$@" --env-file "$TMPDIR_UPD/custom.env"
 if [ -n "$NET_MODE" ] && [ "$NET_MODE" != "default" ] && [ "$NET_MODE" != "bridge" ]; then
@@ -97,18 +148,22 @@ docker stop -t 10 "$NAME" >/dev/null 2>&1 || true
 docker rename "$NAME" "$PREV"
 
 if docker "$@" >/dev/null 2>&1; then
-    docker rm "$PREV" >/dev/null 2>&1 || true
-    # Clean up old image if no other container references it
-    if [ "$OLD_ID" != "$NEW_ID" ]; then
-        docker rmi "$OLD_ID" >/dev/null 2>&1 || true
+    sleep 5
+    STATUS="$(docker inspect --format '{{.State.Status}}' "$NAME" 2>/dev/null || echo dead)"
+    RESTARTS="$(docker inspect --format '{{.RestartCount}}' "$NAME" 2>/dev/null || echo 1)"
+    if [ "$STATUS" = "running" ] && [ "$RESTARTS" -eq 0 ]; then
+        docker rm "$PREV" >/dev/null 2>&1 || true
+        if [ "$OLD_ID" != "$NEW_ID" ]; then
+            docker rmi "$OLD_ID" >/dev/null 2>&1 || true
+        fi
+        echo "OK Updated $NAME -> $TARGET_IMG"
+        exit 0
     fi
-    echo "OK Updated $NAME -> $TARGET_IMG"
-    exit 0
-else
-    echo "ERR Recreate failed - rolling back $NAME"
-    docker rm -f "$NAME" >/dev/null 2>&1 || true
-    docker rename "$PREV" "$NAME" >/dev/null 2>&1 || true
-    docker start "$NAME" >/dev/null 2>&1 || true
-    echo "ERR Update failed for $NAME (rolled back)"
-    exit 1
 fi
+
+echo "ERR New container failed health check - rolling back $NAME"
+docker rm -f "$NAME" >/dev/null 2>&1 || true
+docker rename "$PREV" "$NAME" >/dev/null 2>&1 || true
+docker start "$NAME" >/dev/null 2>&1 || true
+echo "ERR Update failed for $NAME (rolled back)"
+exit 1
