@@ -1,6 +1,6 @@
-# Samsung Galaxy A23 (`SM-A236E` / `a23q`) Alpine Linux Docker & Dashboard
+# Samsung Galaxy A23 4G (`SM-A235F` / `a23q`) Alpine Linux Docker & Dashboard
 
-Native Alpine Linux + Docker server running directly on a Samsung Galaxy A23 (`4.19.157` kernel, `aarch64`) with a custom DRM framebuffer UI, authenticated web dashboard, 24×7 hardware charging bypass, Adreno 610 KGSL/Turnip GPU support, and OpenWrt USB-only LAN failover.
+Native Alpine Linux + Docker server running directly on a Samsung Galaxy A23 4G (`SM6225` Snapdragon 680 / Adreno 610, `4.19.157` kernel, `aarch64`) with a custom DRM framebuffer UI, authenticated web dashboard, 24×7 hardware charging bypass, Adreno 610 KGSL/Turnip GPU support, and OpenWrt USB-only LAN failover.
 
 ## Features
 - **4-Page Web & DRM Framebuffer Dashboard (`src/a23_display.c`)**

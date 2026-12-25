@@ -1,9 +1,9 @@
 # AGENT.md — End-to-End Rebuild Guide from Upstream Kernel
 
-This document is a technical blueprint for an AI agent or developer rebuilding the **Samsung Galaxy A23 (`SM-A236E` / `a23q`) Bare-Metal Alpine Linux + Docker Server** from scratch, starting from the upstream Android kernel:
+This document is a technical blueprint for an AI agent or developer rebuilding the **Samsung Galaxy A23 4G (`SM-A235F` / `a23q`) Bare-Metal Alpine Linux + Docker Server** from scratch, starting from the upstream Android kernel:
 
 - **Upstream Kernel**: `https://github.com/wonderful-mobile/android_kernel_samsung_a23q` (branch `wonderful-u9`, Linux `4.19.157`, `arm64` / `aarch64`)
-- **Target Device**: Samsung Galaxy A23 5G / LTE (`SM-A236E`, Qualcomm SM6375 / Adreno 610, UFS storage)
+- **Target Device**: Samsung Galaxy A23 4G (`SM-A235F` / `a23q`, Qualcomm Snapdragon 680 / `SM6225` `khaje`, Adreno 610, UFS storage)
 
 ---
 
