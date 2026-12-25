@@ -23,46 +23,61 @@ trap 'rm -rf "$TMPDIR_UPD"' EXIT
 TARGET_IMG="$OLD_IMG"
 
 if [ "$NAME" = "netpulse" ] || echo "$OLD_IMG" | grep -qE '^(ghcr\.io/gnacho/)?netpulse:'; then
-    echo "Checking latest gnacho/netpulse GitHub release..."
-    TAG="$(wget -qO- -T 10 'https://api.github.com/repos/gnacho/netpulse/releases/latest' 2>/dev/null | sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)"
-    if [ -z "$TAG" ]; then
-        echo "ERR Failed to query GitHub Releases for gnacho/netpulse"
-        exit 1
-    fi
-    VER="${TAG#v}"
-    TARGET_IMG="netpulse:${TAG}-arm64"
-    if [ "$OLD_IMG" = "$TARGET_IMG" ]; then
-        echo "OK netpulse already up to date ($TARGET_IMG)"
-        exit 0
-    fi
-
-    TAR_NAME="netpulse_${VER}_linux_arm64.tar.gz"
-    BASE_URL="https://github.com/gnacho/netpulse/releases/download/${TAG}"
-    echo "Downloading ${TAR_NAME} from GitHub Releases..."
-    if ! wget -qO "$TMPDIR_UPD/$TAR_NAME" -T 60 "${BASE_URL}/${TAR_NAME}"; then
-        echo "ERR Download failed for ${TAR_NAME} (container untouched)"
-        exit 1
-    fi
-    if wget -qO "$TMPDIR_UPD/checksums.txt" -T 15 "${BASE_URL}/checksums.txt"; then
-        EXP="$(grep " ${TAR_NAME}\$" "$TMPDIR_UPD/checksums.txt" | awk '{print $1}' | head -n 1 || true)"
-        if [ -n "$EXP" ]; then
-            GOT="$(sha256sum "$TMPDIR_UPD/$TAR_NAME" | awk '{print $1}')"
-            if [ "$EXP" != "$GOT" ]; then
-                echo "ERR SHA-256 mismatch for ${TAR_NAME}"
-                exit 1
-            fi
+    GHCR_IMG="ghcr.io/gnacho/netpulse:latest"
+    echo "Pulling $GHCR_IMG..."
+    GHCR_OK=0
+    if docker pull "$GHCR_IMG" >/dev/null 2>&1; then
+        # Verify ELF e_machine == 0x00b7 (little-endian aarch64: b7 00 at offset 18..19)
+        EMACH="$(docker run --rm --entrypoint sh "$GHCR_IMG" -c 'od -An -tx1 -j18 -N2 /usr/local/bin/netpulse 2>/dev/null' | tr -d ' \n' || true)"
+        if [ "$EMACH" = "b700" ]; then
+            TARGET_IMG="$GHCR_IMG"
+            GHCR_OK=1
+        else
+            echo "GHCR image binary is not aarch64 (e_machine=$EMACH), falling back to GitHub Releases..."
+            docker rmi "$GHCR_IMG" >/dev/null 2>&1 || true
         fi
     fi
 
-    tar -xzf "$TMPDIR_UPD/$TAR_NAME" -C "$TMPDIR_UPD" netpulse
-    # Verify ELF e_machine == 0x00b7 (little-endian aarch64: b7 00 at offset 18..19)
-    EMACH="$(od -An -tx1 -j18 -N2 "$TMPDIR_UPD/netpulse" | tr -d ' \n')"
-    if [ "$EMACH" != "b700" ]; then
-        echo "ERR Downloaded binary is not aarch64 (e_machine=$EMACH)"
-        exit 1
-    fi
+    if [ "$GHCR_OK" -eq 0 ]; then
+        echo "Checking latest gnacho/netpulse GitHub release..."
+        TAG="$(wget -qO- -T 10 'https://api.github.com/repos/gnacho/netpulse/releases/latest' 2>/dev/null | sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)"
+        if [ -z "$TAG" ]; then
+            echo "ERR Failed to query GitHub Releases for gnacho/netpulse"
+            exit 1
+        fi
+        VER="${TAG#v}"
+        TARGET_IMG="netpulse:${TAG}-arm64"
+        if [ "$OLD_IMG" = "$TARGET_IMG" ]; then
+            echo "OK netpulse already up to date ($TARGET_IMG; awaiting GHCR 2.61.1 arm64 fix)"
+            exit 0
+        fi
 
-    cat > "$TMPDIR_UPD/Dockerfile" <<'EOF'
+        TAR_NAME="netpulse_${VER}_linux_arm64.tar.gz"
+        BASE_URL="https://github.com/gnacho/netpulse/releases/download/${TAG}"
+        echo "Downloading ${TAR_NAME} from GitHub Releases..."
+        if ! wget -qO "$TMPDIR_UPD/$TAR_NAME" -T 60 "${BASE_URL}/${TAR_NAME}"; then
+            echo "ERR Download failed for ${TAR_NAME} (container untouched)"
+            exit 1
+        fi
+        if wget -qO "$TMPDIR_UPD/checksums.txt" -T 15 "${BASE_URL}/checksums.txt"; then
+            EXP="$(grep " ${TAR_NAME}\$" "$TMPDIR_UPD/checksums.txt" | awk '{print $1}' | head -n 1 || true)"
+            if [ -n "$EXP" ]; then
+                GOT="$(sha256sum "$TMPDIR_UPD/$TAR_NAME" | awk '{print $1}')"
+                if [ "$EXP" != "$GOT" ]; then
+                    echo "ERR SHA-256 mismatch for ${TAR_NAME}"
+                    exit 1
+                fi
+            fi
+        fi
+
+        tar -xzf "$TMPDIR_UPD/$TAR_NAME" -C "$TMPDIR_UPD" netpulse
+        EMACH="$(od -An -tx1 -j18 -N2 "$TMPDIR_UPD/netpulse" | tr -d ' \n')"
+        if [ "$EMACH" != "b700" ]; then
+            echo "ERR Downloaded binary is not aarch64 (e_machine=$EMACH)"
+            exit 1
+        fi
+
+        cat > "$TMPDIR_UPD/Dockerfile" <<'EOF'
 FROM alpine:3.20
 RUN apk add --no-cache ca-certificates tzdata openssh-client \
     && addgroup -g 1000 -S netpulse \
@@ -76,10 +91,11 @@ WORKDIR /data
 EXPOSE 3000
 ENTRYPOINT ["/usr/local/bin/netpulse"]
 EOF
-    echo "Building $TARGET_IMG..."
-    if ! docker build -q -t "$TARGET_IMG" "$TMPDIR_UPD" >/dev/null 2>&1; then
-        echo "ERR Failed building $TARGET_IMG (container untouched)"
-        exit 1
+        echo "Building $TARGET_IMG..."
+        if ! docker build -q -t "$TARGET_IMG" "$TMPDIR_UPD" >/dev/null 2>&1; then
+            echo "ERR Failed building $TARGET_IMG (container untouched)"
+            exit 1
+        fi
     fi
 else
     case "$TARGET_IMG" in
