@@ -163,7 +163,7 @@ if [ -f /mnt/cache/alpine-docker.sqfs ] && [ ! -f /mnt/cache/.skip_sqfs ]; then
       mount --move /dev /mnt/newroot/dev
       mount --move /proc /mnt/newroot/proc
       mount --move /sys /mnt/newroot/sys
-      exec /bin/busybox chroot /mnt/newroot /etc/init.d/stage2_init
+      exec /bin/busybox switch_root /mnt/newroot /etc/init.d/stage2_init
     fi
   fi
 fi

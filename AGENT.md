@@ -87,7 +87,7 @@ Because the Android `BOOT` partition (`sda25`) is capped at **96 MiB**, the syst
    - Mounts `proc`, `sysfs`, `devtmpfs`, `configfs`, `pstore`.
    - Enables USB data (`echo 1 > /sys/class/usb_notify/usb_control/usb_data_enabled`).
    - Configures USB ConfigFS gadget `g1` (`0x1d6b:0x0104`, `ncm.usb0` + `acm.gs0`) bound to UDC `4e00000.dwc3`.
-   - Waits for `/dev/sda30`, mounts `/mnt/cache`, mounts `/mnt/cache/alpine-docker.sqfs` read-only at `/mnt/lower`, creates a `3G` `tmpfs` `/mnt/rw`, combines them with `overlayfs` at `/mnt/newroot`, moves `/dev`, `/proc`, `/sys`, `/mnt/cache`, and `exec`s `/etc/init.d/stage2_init`.
+   - Waits for `/dev/sda30`, mounts `/mnt/cache`, mounts `/mnt/cache/alpine-docker.sqfs` read-only at `/mnt/lower`, creates a `3G` `tmpfs` `/mnt/rw`, combines them with `overlayfs` at `/mnt/newroot`, moves `/dev`, `/proc`, `/sys`, `/mnt/cache`, and `exec`s `busybox switch_root /mnt/newroot /etc/init.d/stage2_init` (must be `switch_root`, **not** `chroot`, or `runc` `docker exec` and container `HEALTHCHECK`s fail with `open /proc/self/fd: no such file or directory`).
    - If `/mnt/cache/.skip_sqfs` exists or the squashfs mount fails, drops cleanly into a rescue shell with `dropbear` SSH on `usb0` (`10.42.0.2`).
 
 2. **Build Stage-2 `alpine-docker.sqfs`**:
